@@ -1,0 +1,139 @@
+/* RP2350B upper GPIO bank (GPIO32..47). Zephyr pin N == GPIO(32+N). No interrupts. */
+
+#include <errno.h>
+#include <zephyr/drivers/gpio.h>
+#include <hardware/gpio.h>
+#include <zephyr/drivers/gpio/gpio_utils.h>
+
+#define DT_DRV_COMPAT raspberrypi_pico_gpio_hi
+#define HI(x) ((uint64_t)(uint32_t)(x) << 32)
+#define PIN(p) ((p) + 32)
+
+BUILD_ASSERT(NUM_BANK0_GPIOS == 48, "Build for RP2350B: NUM_BANK0_GPIOS must be 48");
+
+struct gpio_hi_data {
+	struct gpio_driver_data common;
+	uint32_t single_ended_mask;
+	uint32_t open_drain_mask;
+};
+
+static int gpio_hi_configure(const struct device *dev, gpio_pin_t pin, gpio_flags_t flags)
+{
+	struct gpio_hi_data *data = dev->data;
+	uint32_t g = PIN(pin);
+
+	if (flags == GPIO_DISCONNECTED) {
+		gpio_disable_pulls(g);
+		hw_write_masked(&pads_bank0_hw->io[g], PADS_BANK0_GPIO0_OD_BITS,
+				PADS_BANK0_GPIO0_IE_BITS | PADS_BANK0_GPIO0_OD_BITS);
+#ifdef PADS_BANK0_GPIO0_ISO_BITS
+		hw_set_bits(&pads_bank0_hw->io[g], PADS_BANK0_GPIO0_ISO_BITS);
+#endif
+		return 0;
+	}
+
+	gpio_set_pulls(g, (flags & GPIO_PULL_UP) != 0U, (flags & GPIO_PULL_DOWN) != 0U);
+	gpio_set_function(g, GPIO_FUNC_SIO);
+
+	if (flags & GPIO_INPUT) {
+		gpio_set_dir(g, GPIO_IN);
+	} else {
+		gpio_set_input_enabled(g, false);
+	}
+
+	if (flags & GPIO_OUTPUT) {
+		if (flags & GPIO_SINGLE_ENDED) {
+			data->single_ended_mask |= BIT(pin);
+			if (flags & GPIO_LINE_OPEN_DRAIN) {
+				data->open_drain_mask |= BIT(pin);
+				gpio_put(g, 0);
+				gpio_set_dir(g, flags & GPIO_OUTPUT_INIT_LOW);
+			} else {
+				data->open_drain_mask &= ~BIT(pin);
+				gpio_put(g, 1);
+				gpio_set_dir(g, flags & GPIO_OUTPUT_INIT_HIGH);
+			}
+		} else {
+			data->single_ended_mask &= ~BIT(pin);
+			if (flags & GPIO_OUTPUT_INIT_HIGH) {
+				gpio_put(g, 1);
+			} else if (flags & GPIO_OUTPUT_INIT_LOW) {
+				gpio_put(g, 0);
+			}
+			gpio_set_dir(g, GPIO_OUT);
+		}
+	}
+	return 0;
+}
+
+static int gpio_hi_port_get_raw(const struct device *dev, uint32_t *value)
+{
+	*value = (uint32_t)(gpio_get_all64() >> 32);
+	return 0;
+}
+
+static int gpio_hi_set_masked(const struct device *port, uint32_t mask, uint32_t value)
+{
+	struct gpio_hi_data *d = port->data;
+
+	gpio_put_masked64(HI(mask & ~d->single_ended_mask), HI(value));
+	gpio_set_dir_masked64(HI(mask & d->single_ended_mask & d->open_drain_mask), HI(~value));
+	gpio_set_dir_masked64(HI(mask & d->single_ended_mask & ~d->open_drain_mask), HI(value));
+	return 0;
+}
+
+static int gpio_hi_set_bits(const struct device *port, uint32_t pins)
+{
+	struct gpio_hi_data *d = port->data;
+
+	gpio_set_mask64(HI(pins & ~d->single_ended_mask));
+	gpio_set_dir_in_masked64(HI(pins & d->single_ended_mask & d->open_drain_mask));
+	gpio_set_dir_out_masked64(HI(pins & d->single_ended_mask & ~d->open_drain_mask));
+	return 0;
+}
+
+static int gpio_hi_clear_bits(const struct device *port, uint32_t pins)
+{
+	struct gpio_hi_data *d = port->data;
+
+	gpio_clr_mask64(HI(pins & ~d->single_ended_mask));
+	gpio_set_dir_out_masked64(HI(pins & d->single_ended_mask & d->open_drain_mask));
+	gpio_set_dir_in_masked64(HI(pins & d->single_ended_mask & ~d->open_drain_mask));
+	return 0;
+}
+
+static int gpio_hi_toggle_bits(const struct device *port, uint32_t pins)
+{
+	struct gpio_hi_data *d = port->data;
+
+	gpio_xor_mask64(HI(pins & ~d->single_ended_mask));
+	sio_hw->gpio_hi_oe_togl = (pins & d->single_ended_mask);
+	return 0;
+}
+
+static int gpio_hi_int_cfg(const struct device *dev, gpio_pin_t pin,
+			   enum gpio_int_mode mode, enum gpio_int_trig trig)
+{
+	return (mode == GPIO_INT_DISABLE) ? 0 : -ENOTSUP;
+}
+
+static DEVICE_API(gpio, gpio_hi_api) = {
+	.pin_configure = gpio_hi_configure,
+	.port_get_raw = gpio_hi_port_get_raw,
+	.port_set_masked_raw = gpio_hi_set_masked,
+	.port_set_bits_raw = gpio_hi_set_bits,
+	.port_clear_bits_raw = gpio_hi_clear_bits,
+	.port_toggle_bits = gpio_hi_toggle_bits,
+	.pin_interrupt_configure = gpio_hi_int_cfg,
+};
+
+#define GPIO_HI_INIT(idx)							\
+	static const struct gpio_driver_config gpio_hi_##idx##_cfg = {		\
+		.port_pin_mask = GPIO_PORT_PIN_MASK_FROM_DT_INST(idx),		\
+	};									\
+	static struct gpio_hi_data gpio_hi_##idx##_data;			\
+	DEVICE_DT_INST_DEFINE(idx, NULL, NULL, &gpio_hi_##idx##_data,		\
+			      &gpio_hi_##idx##_cfg, POST_KERNEL,		\
+			      CONFIG_GPIO_INIT_PRIORITY, &gpio_hi_api);
+
+DT_INST_FOREACH_STATUS_OKAY(GPIO_HI_INIT)

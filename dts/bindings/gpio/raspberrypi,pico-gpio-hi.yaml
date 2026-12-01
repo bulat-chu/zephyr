@@ -1,0 +1,13 @@
+description: Raspberry Pi RP2350B upper GPIO bank (GPIO32..47)
+
+compatible: "raspberrypi,pico-gpio-hi"
+
+include: [gpio-controller.yaml, base.yaml]
+
+properties:
+  "#gpio-cells":
+    const: 2
+
+gpio-cells:
+  - pin
+  - flags

@@ -291,7 +291,11 @@ static void gpio_rpi_isr(const struct device *dev)
 	uint32_t pin;
 
 	irq_ctrl_base = &iobank0_hw->proc0_irq_ctrl;
-	for (pin = 0; pin < NUM_BANK0_GPIOS; pin++) {
+	uint32_t mask = data->int_enabled_mask;
+
+	while (mask) {
+		pin = __builtin_ctz(mask);
+		mask &= mask - 1U;
 		status_reg = &irq_ctrl_base->ints[pin / 8];
 		events = (*status_reg >> 4 * (pin % 8)) & ALL_EVENTS;
 		if (events) {
