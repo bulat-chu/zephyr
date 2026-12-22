@@ -282,6 +282,11 @@ static DEVICE_API(gpio, gpio_rpi_driver_api) = {
 #endif
 };
 
+/* GPIO32..47 of the RP2350B share IO_IRQ_BANK0: gpio_rpi_pico_hi.c handles them from here */
+__weak void gpio_rpi_pico_hi_isr(void)
+{
+}
+
 static void gpio_rpi_isr(const struct device *dev)
 {
 	struct gpio_rpi_data *data = dev->data;
@@ -303,6 +308,7 @@ static void gpio_rpi_isr(const struct device *dev)
 			gpio_fire_callbacks(&data->callbacks, dev, BIT(pin));
 		}
 	}
+	gpio_rpi_pico_hi_isr();
 }
 
 static int gpio_rpi_bank_init(const struct device *dev)

@@ -1,8 +1,13 @@
-/* RP2350B upper GPIO bank (GPIO32..47). Zephyr pin N == GPIO(32+N). No interrupts. */
+/*
+ * RP2350B upper GPIO bank (GPIO32..47). Zephyr pin N == GPIO(32+N).
+ * Interrupts: the pins share IO_IRQ_BANK0 with GPIO0..31; the bank-0 driver (gpio_rpi_pico.c)
+ * owns that IRQ and calls gpio_rpi_pico_hi_isr() at the end of its ISR. One instance only.
+ */
 
 #include <errno.h>
 #include <zephyr/drivers/gpio.h>
 #include <hardware/gpio.h>
+#include <hardware/structs/iobank0.h>
 #include <zephyr/drivers/gpio/gpio_utils.h>
 
 #define DT_DRV_COMPAT raspberrypi_pico_gpio_hi
@@ -11,11 +16,18 @@
 
 BUILD_ASSERT(NUM_BANK0_GPIOS == 48, "Build for RP2350B: NUM_BANK0_GPIOS must be 48");
 
+#define ALL_EVENTS (GPIO_IRQ_EDGE_FALL | GPIO_IRQ_EDGE_RISE | GPIO_IRQ_LEVEL_LOW | GPIO_IRQ_LEVEL_HIGH)
+
 struct gpio_hi_data {
 	struct gpio_driver_data common;
+	sys_slist_t callbacks;
+	uint32_t int_enabled_mask;
 	uint32_t single_ended_mask;
 	uint32_t open_drain_mask;
 };
+
+BUILD_ASSERT(DT_NUM_INST_STATUS_OKAY(DT_DRV_COMPAT) <= 1, "one raspberrypi,pico-gpio-hi node only");
+#define HI_DEV DEVICE_DT_INST_GET(0)
 
 static int gpio_hi_configure(const struct device *dev, gpio_pin_t pin, gpio_flags_t flags)
 {
@@ -114,7 +126,59 @@ static int gpio_hi_toggle_bits(const struct device *port, uint32_t pins)
 static int gpio_hi_int_cfg(const struct device *dev, gpio_pin_t pin,
 			   enum gpio_int_mode mode, enum gpio_int_trig trig)
 {
-	return (mode == GPIO_INT_DISABLE) ? 0 : -ENOTSUP;
+	struct gpio_hi_data *data = dev->data;
+	uint32_t events = 0;
+
+	gpio_set_irq_enabled(PIN(pin), ALL_EVENTS, false);
+	if (mode != GPIO_INT_DISABLE) {
+		if (mode & GPIO_INT_EDGE) {
+			if (trig & GPIO_INT_LOW_0) {
+				events |= GPIO_IRQ_EDGE_FALL;
+			}
+			if (trig & GPIO_INT_HIGH_1) {
+				events |= GPIO_IRQ_EDGE_RISE;
+			}
+		} else {
+			if (trig & GPIO_INT_LOW_0) {
+				events |= GPIO_IRQ_LEVEL_LOW;
+			}
+			if (trig & GPIO_INT_HIGH_1) {
+				events |= GPIO_IRQ_LEVEL_HIGH;
+			}
+		}
+		gpio_set_irq_enabled(PIN(pin), events, true);
+	}
+	WRITE_BIT(data->int_enabled_mask, pin, mode != GPIO_INT_DISABLE);
+	return 0;
+}
+
+static int gpio_hi_manage_callback(const struct device *dev, struct gpio_callback *callback,
+				   bool set)
+{
+	struct gpio_hi_data *data = dev->data;
+
+	return gpio_manage_callback(&data->callbacks, callback, set);
+}
+
+/* called by the bank-0 ISR (IO_IRQ_BANK0, core 0) */
+void gpio_rpi_pico_hi_isr(void)
+{
+	const struct device *dev = HI_DEV;
+	struct gpio_hi_data *data = dev->data;
+	uint32_t mask = data->int_enabled_mask;
+
+	while (mask) {
+		const uint32_t pin = __builtin_ctz(mask);
+		const uint32_t g = PIN(pin);
+		const uint32_t events =
+			(iobank0_hw->proc0_irq_ctrl.ints[g / 8] >> (4 * (g % 8))) & ALL_EVENTS;
+
+		mask &= mask - 1U;
+		if (events) {
+			gpio_acknowledge_irq(g, ALL_EVENTS);
+			gpio_fire_callbacks(&data->callbacks, dev, BIT(pin));
+		}
+	}
 }
 
 static DEVICE_API(gpio, gpio_hi_api) = {
@@ -125,6 +189,7 @@ static DEVICE_API(gpio, gpio_hi_api) = {
 	.port_clear_bits_raw = gpio_hi_clear_bits,
 	.port_toggle_bits = gpio_hi_toggle_bits,
 	.pin_interrupt_configure = gpio_hi_int_cfg,
+	.manage_callback = gpio_hi_manage_callback,
 };
 
 #define GPIO_HI_INIT(idx)							\
